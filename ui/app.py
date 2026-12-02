@@ -6,6 +6,8 @@ into each other directly.
 from __future__ import annotations
 
 import json
+import re
+import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import font as tkfont
@@ -60,7 +62,12 @@ class QDAApp(tk.Tk):
         if layout.get("scale") != scale():
             return  # saved at another display scale: sizes would be off
         if isinstance(layout.get("geometry"), str):
-            self.geometry(layout["geometry"])
+            self._apply_saved_geometry(layout["geometry"])
+        if layout.get("zoomed"):
+            try:
+                self.state("zoomed")
+            except tk.TclError:
+                pass  # not supported by this window manager
 
         def place_sashes():
             for name, pane in self._split_panes().items():
@@ -78,14 +85,55 @@ class QDAApp(tk.Tk):
         # Sashes can only be placed once the panes have their real size.
         self.after(200, place_sashes)
 
+    def _apply_saved_geometry(self, geometry: str):
+        """Restore the saved size, and the saved position only if it is still
+        on a connected monitor. A window last closed on a monitor that is no
+        longer attached (or while minimized) would otherwise open off-screen:
+        present in the taskbar but nowhere to be seen."""
+        match = re.fullmatch(r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", geometry.strip())
+        if not match:
+            return
+        w, h, x, y = map(int, match.groups())
+        if self._is_on_screen(x, y, w):
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        else:
+            # Keep the size, fitted to the screen; let Windows choose where.
+            w = min(w, self.winfo_screenwidth())
+            h = min(h, self.winfo_screenheight())
+            self.geometry(f"{w}x{h}")
+
+    def _is_on_screen(self, x: int, y: int, w: int) -> bool:
+        """True if the middle of the window's title bar is on a monitor, so the
+        user can see it and drag it."""
+        cx, cy = x + w // 2, y + px(15)
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+                MONITOR_DEFAULTTONULL = 0
+                user32 = ctypes.windll.user32
+                user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+                user32.MonitorFromPoint.restype = wintypes.HMONITOR
+                return bool(user32.MonitorFromPoint(wintypes.POINT(cx, cy), MONITOR_DEFAULTTONULL))
+            except Exception:  # noqa: BLE001 -- fall back to the primary screen check
+                pass
+        return 0 <= cx < self.winfo_screenwidth() and 0 <= cy < self.winfo_screenheight()
+
     def _save_layout(self):
         sashes = {}
         for name, pane in self._split_panes().items():
             axis = 0 if pane.cget("orient") == "horizontal" else 1
             sashes[name] = [pane.sash_coord(i)[axis] for i in range(len(pane.panes()) - 1)]
+        layout = {"sashes": sashes, "scale": scale()}
+        state = self.state()
+        if state == "zoomed":
+            layout["zoomed"] = True
+        elif state == "normal":
+            # A minimized window reports a hidden position (-32000, -32000).
+            layout["geometry"] = self.geometry()
         try:
             LAYOUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-            LAYOUT_FILE.write_text(json.dumps({"geometry": self.geometry(), "sashes": sashes, "scale": scale()}), encoding="utf-8")
+            LAYOUT_FILE.write_text(json.dumps(layout), encoding="utf-8")
         except OSError:
             pass  # a layout that isn't remembered is no reason to block closing
 
